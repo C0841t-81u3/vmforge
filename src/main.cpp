@@ -1,117 +1,24 @@
 // vmforge — CLI front-end for managing QEMU virtual machines
-// GUI frontend (Qt) is wired up in CMakeLists.txt behind -DBUILD_GUI=ON but
-// not yet implemented — this binary is the working CLI core.
 
-#include <cstdlib>
-#include <filesystem>
-#include <fstream>
+#include "vmforge/manager.hpp"
+
 #include <iomanip>
 #include <iostream>
-#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
-namespace fs = std::filesystem;
-
 namespace {
 
-fs::path vmRoot() {
-    const char* home = std::getenv("HOME");
-    fs::path root = fs::path(home ? home : ".") / ".vmforge" / "vms";
-    fs::create_directories(root);
-    return root;
+std::string argStr(const std::vector<std::string>& args, const std::string& flag, const std::string& def) {
+    for (size_t i = 0; i + 1 < args.size(); ++i)
+        if (args[i] == flag) return args[i + 1];
+    return def;
 }
 
-struct VmConfig {
-    std::string name;
-    std::string diskSize = "20G";
-    int ramMb = 2048;
-    int cpus = 2;
-    std::string isoPath;
-};
-
-void writeConfig(const VmConfig& cfg) {
-    fs::path dir = vmRoot() / cfg.name;
-    fs::create_directories(dir);
-    std::ofstream f(dir / "config.ini");
-    f << "name=" << cfg.name << "\n"
-       << "disk_size=" << cfg.diskSize << "\n"
-       << "ram_mb=" << cfg.ramMb << "\n"
-       << "cpus=" << cfg.cpus << "\n"
-       << "iso_path=" << cfg.isoPath << "\n";
-}
-
-VmConfig readConfig(const std::string& name) {
-    VmConfig cfg;
-    cfg.name = name;
-    std::ifstream f(vmRoot() / name / "config.ini");
-    if (!f) throw std::runtime_error("no such VM: " + name);
-    std::string line;
-    while (std::getline(f, line)) {
-        auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string key = line.substr(0, eq), val = line.substr(eq + 1);
-        if (key == "disk_size") cfg.diskSize = val;
-        else if (key == "ram_mb") cfg.ramMb = std::stoi(val);
-        else if (key == "cpus") cfg.cpus = std::stoi(val);
-        else if (key == "iso_path") cfg.isoPath = val;
-    }
-    return cfg;
-}
-
-int runCommand(const std::string& cmd) {
-    std::cout << "$ " << cmd << "\n";
-    return std::system(cmd.c_str());
-}
-
-void createVm(const VmConfig& cfg) {
-    fs::path dir = vmRoot() / cfg.name;
-    if (fs::exists(dir / "config.ini")) throw std::runtime_error("VM already exists: " + cfg.name);
-    writeConfig(cfg);
-    fs::path disk = dir / "disk.qcow2";
-    std::ostringstream cmd;
-    cmd << "qemu-img create -f qcow2 " << disk.string() << " " << cfg.diskSize;
-    int rc = runCommand(cmd.str());
-    if (rc != 0)
-        std::cout << "(note: qemu-img not available in this environment — config saved, "
-                      "disk image creation skipped; run again once qemu-utils is installed)\n";
-    std::cout << "Created VM '" << cfg.name << "' — " << cfg.ramMb << "MB RAM, " << cfg.cpus
-               << " vCPU(s), " << cfg.diskSize << " disk\n";
-}
-
-void listVms() {
-    std::cout << std::left << std::setw(16) << "NAME" << std::setw(10) << "RAM(MB)" << std::setw(6)
-               << "CPUS" << "DISK\n";
-    for (auto& entry : fs::directory_iterator(vmRoot())) {
-        if (!entry.is_directory()) continue;
-        try {
-            VmConfig cfg = readConfig(entry.path().filename().string());
-            std::cout << std::left << std::setw(16) << cfg.name << std::setw(10) << cfg.ramMb
-                       << std::setw(6) << cfg.cpus << cfg.diskSize << "\n";
-        } catch (...) { /* skip malformed entries */ }
-    }
-}
-
-void startVm(const std::string& name, bool headless) {
-    VmConfig cfg = readConfig(name);
-    fs::path disk = vmRoot() / name / "disk.qcow2";
-    std::ostringstream cmd;
-    cmd << "qemu-system-x86_64 -m " << cfg.ramMb << " -smp " << cfg.cpus << " -hda "
-         << disk.string() << " -enable-kvm";
-    if (!cfg.isoPath.empty()) cmd << " -cdrom " << cfg.isoPath;
-    if (headless) cmd << " -nographic";
-    int rc = runCommand(cmd.str());
-    if (rc != 0)
-        std::cout << "(qemu-system-x86_64 not available / failed to launch in this environment — "
-                      "command above is what vmforge would run)\n";
-}
-
-void snapshotVm(const std::string& name, const std::string& snapshotName) {
-    fs::path disk = vmRoot() / name / "disk.qcow2";
-    std::ostringstream cmd;
-    cmd << "qemu-img snapshot -c " << snapshotName << " " << disk.string();
-    int rc = runCommand(cmd.str());
-    if (rc != 0) std::cout << "(qemu-img not available — snapshot command shown above)\n";
+bool hasFlag(const std::vector<std::string>& args, const std::string& flag) {
+    for (const auto& a : args) if (a == flag) return true;
+    return false;
 }
 
 void printUsage() {
@@ -119,46 +26,88 @@ void printUsage() {
         "vmforge — QEMU VM manager\n\n"
         "Usage:\n"
         "  vmforge create <name> [--ram MB] [--cpus N] [--disk SIZE] [--iso path.iso]\n"
+        "                        [--port-forward [tcp|udp/]HOST:GUEST] [--dry-run]\n"
         "  vmforge list\n"
-        "  vmforge start <name> [--headless]\n"
-        "  vmforge snapshot <name> <snapshot-name>\n";
-}
-
-std::string argStr(const std::vector<std::string>& args, const std::string& flag,
-                    const std::string& def) {
-    for (size_t i = 0; i + 1 < args.size(); ++i)
-        if (args[i] == flag) return args[i + 1];
-    return def;
-}
-
-bool hasFlag(const std::vector<std::string>& args, const std::string& flag) {
-    for (auto& a : args) if (a == flag) return true;
-    return false;
+        "  vmforge info <name>\n"
+        "  vmforge start <name> [--headless] [--no-kvm] [--dry-run]\n"
+        "  vmforge delete <name>\n"
+        "  vmforge snapshot create <name> <snap> [--dry-run]\n"
+        "  vmforge snapshot list <name> [--dry-run]\n"
+        "  vmforge snapshot restore <name> <snap> [--dry-run]\n"
+        "  vmforge snapshot delete <name> <snap> [--dry-run]\n"
+        "  vmforge snapshot <name> <snap>          (shorthand for snapshot create)\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
-    if (args.empty()) {
+    if (args.empty() || args[0] == "--help" || args[0] == "-h") {
         printUsage();
-        return 1;
+        return args.empty() ? 1 : 0;
     }
+
+    bool dryRun = hasFlag(args, "--dry-run");
     try {
         if (args[0] == "create" && args.size() >= 2) {
-            VmConfig cfg;
+            vmforge::VmConfig cfg;
             cfg.name = args[1];
             cfg.ramMb = std::stoi(argStr(args, "--ram", "2048"));
             cfg.cpus = std::stoi(argStr(args, "--cpus", "2"));
             cfg.diskSize = argStr(args, "--disk", "20G");
             cfg.isoPath = argStr(args, "--iso", "");
-            createVm(cfg);
+            for (size_t i = 2; i + 1 < args.size(); ++i) {
+                if (args[i] == "--port-forward") {
+                    cfg.portForwards.push_back(vmforge::parsePortForward(args[i + 1]));
+                }
+            }
+            int rc = vmforge::createVm(cfg, dryRun);
+            if (rc != 0) std::cout << "(qemu-img returned non-zero; VM config was saved)\n";
+            std::cout << "Created VM '" << cfg.name << "' — " << cfg.ramMb << "MB RAM, "
+                      << cfg.cpus << " vCPU(s), " << cfg.diskSize << " disk\n";
         } else if (args[0] == "list") {
-            listVms();
+            auto vms = vmforge::listAllVms();
+            std::cout << std::left << std::setw(18) << "NAME" << std::setw(10) << "RAM(MB)"
+                      << std::setw(6) << "CPUS" << std::setw(8) << "DISK" << "PORT FORWARDS\n";
+            for (const auto& cfg : vms) {
+                std::cout << std::left << std::setw(18) << cfg.name << std::setw(10) << cfg.ramMb
+                          << std::setw(6) << cfg.cpus << std::setw(8) << cfg.diskSize;
+                for (size_t i = 0; i < cfg.portForwards.size(); ++i) {
+                    if (i) std::cout << ", ";
+                    std::cout << cfg.portForwards[i].proto << "/" << cfg.portForwards[i].hostPort
+                              << "->" << cfg.portForwards[i].guestPort;
+                }
+                std::cout << "\n";
+            }
+        } else if (args[0] == "info" && args.size() >= 2) {
+            auto cfg = vmforge::readConfig(args[1]);
+            std::cout << "Name          : " << cfg.name << "\n";
+            std::cout << "RAM           : " << cfg.ramMb << " MB\n";
+            std::cout << "vCPUs         : " << cfg.cpus << "\n";
+            std::cout << "Disk Size     : " << cfg.diskSize << "\n";
+            std::cout << "ISO           : " << (cfg.isoPath.empty() ? "(none)" : cfg.isoPath) << "\n";
+            std::cout << "Port Forwards : " << cfg.portForwards.size() << "\n";
+            for (const auto& pf : cfg.portForwards) {
+                std::cout << "  - " << pf.proto << " host:" << pf.hostPort << " -> guest:" << pf.guestPort << "\n";
+            }
         } else if (args[0] == "start" && args.size() >= 2) {
-            startVm(args[1], hasFlag(args, "--headless"));
+            int rc = vmforge::startVm(args[1], hasFlag(args, "--headless"), hasFlag(args, "--no-kvm"), dryRun);
+            if (rc != 0) std::cout << "(qemu-system-x86_64 exited with code " << rc << ")\n";
+        } else if (args[0] == "delete" && args.size() >= 2) {
+            vmforge::deleteVm(args[1]);
+            std::cout << "Deleted VM '" << args[1] << "'\n";
         } else if (args[0] == "snapshot" && args.size() >= 3) {
-            snapshotVm(args[1], args[2]);
+            if (args[1] == "create" && args.size() >= 4) {
+                vmforge::snapshotCreate(args[2], args[3], dryRun);
+            } else if (args[1] == "list" && args.size() >= 3) {
+                vmforge::snapshotList(args[2], dryRun);
+            } else if (args[1] == "restore" && args.size() >= 4) {
+                vmforge::snapshotRestore(args[2], args[3], dryRun);
+            } else if (args[1] == "delete" && args.size() >= 4) {
+                vmforge::snapshotDelete(args[2], args[3], dryRun);
+            } else {
+                vmforge::snapshotCreate(args[1], args[2], dryRun);
+            }
         } else {
             printUsage();
             return 1;
