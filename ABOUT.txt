@@ -1,5 +1,5 @@
 GitHub "About" description:
-CLI front-end for managing QEMU virtual machines — create, list, start, snapshot — Qt GUI in progress.
+CLI front-end for managing QEMU virtual machines — create, list, start, snapshot — Qt GUI.
 
 GitHub "Topics" (tags):
 cpp, qemu, virtualization, vm-manager, devops, cli-tool, qt, systems-programming
